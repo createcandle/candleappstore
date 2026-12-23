@@ -14,7 +14,7 @@ import subprocess
 #import threading
 
 #from .util import valid_ip, arpa_detect_gateways
-from .util import run_command
+from .util import run_command, is_safe_addon_id
 
 #from datetime import datetime,timedelta
 #from dateutil import tz
@@ -22,7 +22,7 @@ from .util import run_command
 
 try:
     from gateway_addon import APIHandler, APIResponse
-    #print("succesfully loaded APIHandler and APIResponse from gateway_addon")
+    #print("successfully loaded APIHandler and APIResponse from gateway_addon")
 except:
     print("Import APIHandler and APIResponse from gateway_addon failed. Use at least WebThings Gateway version 0.10")
     sys.exit(1)
@@ -47,7 +47,7 @@ class CandleappstoreAPIHandler(APIHandler):
         self.session = requests.Session()
         self.session.headers.update({'User-Agent': "candlecontroller1,0"})
             
-        # Intiate extension addon API handler
+        # Initiate extension addon API handler
         try:
             manifest_fname = os.path.join(
                 os.path.dirname(__file__),
@@ -188,7 +188,7 @@ class CandleappstoreAPIHandler(APIHandler):
                             message = "Permission preference has been saved"
                     except Exception as ex:
                         if self.DEBUG:
-                            print("Error saving new permmission: " + str(ex))
+                            print("Error saving new permission: " + str(ex))
                     
                     
                     return APIResponse(
@@ -211,7 +211,7 @@ class CandleappstoreAPIHandler(APIHandler):
                             if self.DEBUG:
                                 print("install_addon: calling adapter.install_addon for addon_id: ", request.body['addon_id'])
                                                         
-                            state = self.adapter.install_addon(request.body['addon_id'],request.body['addon_url'],request.body['addon_checksum'], request.body['update'])
+                            state = self.adapter.install_addon(request.body['addon_id'],request.body['addon_url'],request.body['addon_checksum'], request.body['update'], request.body.get('was_enabled') == True)
                         
                     except Exception as ex:
                         print("caught error handling api install_addon request: ", ex)
@@ -223,6 +223,20 @@ class CandleappstoreAPIHandler(APIHandler):
                       content=json.dumps({'state':state,'previously_installed_versions':self.adapter.persistent_data['previously_installed_versions']}),
                     )
                         
+                # The UI has restarted an addon that was stopped in order to update it
+                elif action == 'addon_restarted':
+                    state = False
+                    addon_id = str(request.body.get('addon_id'))
+                    if addon_id in self.adapter.installing_addons_queue:
+                        self.adapter.installing_addons_queue[addon_id]['restarted_after_update'] = True
+                        state = True
+                    
+                    return APIResponse(
+                      status=200,
+                      content_type='application/json',
+                      content=json.dumps({'state':state}),
+                    )
+                
                 elif action == 'remove_from_installation_queue':
                     state = False
                     try:
@@ -291,7 +305,7 @@ class CandleappstoreAPIHandler(APIHandler):
                                     # is there a cached version of get_apps.json available?
                                     if os.path.exists(self.adapter.cached_get_apps_path):
                                         
-                                        if self.adapter.last_get_apps_update_timestamp < time.time() - (3600):
+                                        if self.adapter.last_get_apps_update_timestamp > time.time() - (3600):
                                             meta['updated_time'] = self.adapter.persistent_data['meta_updated_time']
                                         else:
                                             # Quickly check if there is a new version of the addons overview available
@@ -422,10 +436,13 @@ class CandleappstoreAPIHandler(APIHandler):
                             if release_type != 'pre' and release_type != 'normal':
                                 message = 'Error, unexpected release type'
                             
+                            if not is_safe_addon_id(addon_id):
+                                message = 'Error, invalid addon ID'
+                            
                             
                             if os.path.isdir('/home/pi/.webthings/addons/' + str(addon_id) + '/.git'):
                                 print("install_addon_from_url: aborting, .git folder spotted. Addon_id was: ", addon_id)
-                                message = 'That addon has a .git folder. Update  of ' + str(addon_id) + ' aborted.'
+                                message = 'That addon has a .git folder. Update of ' + str(addon_id) + ' aborted.'
                             
                             arch = 'linux-arm'
                             if self.adapter.bits == 64:
@@ -448,6 +465,9 @@ class CandleappstoreAPIHandler(APIHandler):
                             
                             if addon_id == 'zigbee2mqtt-adapter':
                                 github_user = 'kabbi'
+                            
+                            if not is_safe_addon_id(github_user):
+                                message = 'Error, invalid Github username'
                             
                             if self.DEBUG:
                                 print("install_release:  release_type, github user and addon_id are: ", release_type, github_user, addon_id)
@@ -503,7 +523,8 @@ class CandleappstoreAPIHandler(APIHandler):
                                                     if 'tag_name' in pre_release_json:
                                                         if str(pre_release_json['tag_name']) == str(current_version):
                                                             message = 'Already running the latest ' + str(release_type) + ' release version of ' + str(addon_id)
-                                                            self.adapter.pre_release_addons[addon_id] = current_version
+                                                            if release_type == 'pre':
+                                                                self.adapter.pre_release_addons[addon_id] = current_version
                                                             
                                                     if len(str(message)):
                                                         if self.DEBUG:
@@ -517,7 +538,7 @@ class CandleappstoreAPIHandler(APIHandler):
                                                         for asset_details in pre_release_json["assets"]:
                                                             if self.DEBUG:
                                                                 print("install_release: asset_details: ", asset_details)
-                                                            if 'browser_download_url' in asset_details and 'name' in asset_details and arch in str(asset_details['name']) and not '.sha256sum' in str(asset_details['name']):
+                                                            if 'browser_download_url' in asset_details and 'name' in asset_details and arch in str(asset_details['name']) and not '.sha256sum' in str(asset_details['name']) and not (self.adapter.bits == 32 and 'linux-arm64' in str(asset_details['name'])):
                                                                 python_version_part = '-v' + str(self.adapter.python_version) + '.tgz'
                                                                 if python_version_part in asset_details['name']:
                                                                     best_python_option = str(asset_details['browser_download_url'])
@@ -529,21 +550,24 @@ class CandleappstoreAPIHandler(APIHandler):
                                                         if best_python_option != '' and best_python_option.startswith('https://github.com/'):
                                                             if 'tag_name' in pre_release_json:
                                                                 new_version = str(pre_release_json['tag_name'])
-                                                            state = self.adapter.install_addon_from_url(best_python_option,addon_id)
+                                                            state = self.adapter.install_addon_from_url(best_python_option,addon_id, new_version if release_type == 'pre' else None)
                                                             if state:
                                                                 message = str(addon_id) + ' changed to ' + str(release_type) + ' release version ' + str(pre_release_json['tag_name'])
                                                         elif best_node_option != '' and best_node_option.startswith('https://github.com/'):
                                                             if 'tag_name' in pre_release_json:
                                                                 new_version = str(pre_release_json['tag_name'])
-                                                            state = self.adapter.install_addon_from_url(best_node_option,addon_id, new_version)
+                                                            state = self.adapter.install_addon_from_url(best_node_option,addon_id, new_version if release_type == 'pre' else None)
                                                             if state:
                                                                 message = str(addon_id) + ' updated to ' + str(release_type) + ' release version ' + str(new_version)
                                                         else:
                                                             if self.DEBUG:
                                                                 print("did not find a viable pre-release download url for " + str(addon_id))
                                                             message = 'No relevant ' + str(release_type) + ' release found for ' + str(addon_id)
+                                                        
+                                                        if state and release_type == 'normal':
+                                                            self.adapter.pre_release_addons.pop(addon_id, None)
                                                     
-                                                    else:
+                                                    elif message == '':
                                                         if self.DEBUG:
                                                             print("no tag_name spotted in pre_release_raw_json, aborting attempt to install pre-release")
                                                         message = 'No ' + str(release_type) + ' release found for ' + str(addon_id)
@@ -566,7 +590,7 @@ class CandleappstoreAPIHandler(APIHandler):
                                 else:
                                     if self.DEBUG:
                                         print("install_release: error, raw release json was not a string")
-                                    message = 'downloaded  raw release json was not a string. Perhaps the addon is not on Github? Try it yourself: https://github.com/' + str(github_user) + "/" + str(addon_id)
+                                    message = 'Downloaded raw release json was not a string. Perhaps the addon is not on Github? Try it yourself: https://github.com/' + str(github_user) + "/" + str(addon_id)
                             else:
                                 if self.DEBUG:
                                     print("install_release: early abort")
@@ -596,14 +620,15 @@ class CandleappstoreAPIHandler(APIHandler):
                     state = False
                     try:
                         if self.adapter.keep_data_on_uninstall == False:
-                            if 'addon_id' in request.body:
+                            # An empty addon_id, or one with a path in it, could cause other directories to be deleted
+                            if 'addon_id' in request.body and str(request.body['addon_id']).strip() not in ['','.','..'] and '/' not in str(request.body['addon_id']):
                                 addon_id = str(request.body['addon_id'])
                                 
                                 data_dir_to_delete = os.path.join(self.adapter.user_profile['dataDir'], addon_id)
                                 if self.DEBUG:
                                     print("uninstall data dir: " + str(data_dir_to_delete))
                                 if os.path.isdir(data_dir_to_delete):
-                                    os.system('sudo rm -rf ' + str(data_dir_to_delete))
+                                    subprocess.run(['sudo','rm','-rf','--',str(data_dir_to_delete)])
                                     state = True
                                     if self.DEBUG:
                                         print("data dir deleted")
@@ -616,7 +641,7 @@ class CandleappstoreAPIHandler(APIHandler):
                                 if self.DEBUG:
                                     print("uninstall addon dir: " + str(addon_dir_to_delete))
                                 if os.path.isdir(addon_dir_to_delete):
-                                    os.system('sudo rm -rf ' + str(addon_dir_to_delete))
+                                    subprocess.run(['sudo','rm','-rf','--',str(addon_dir_to_delete)])
                                     state = True
                                     if self.DEBUG:
                                         print("addon dir deleted")

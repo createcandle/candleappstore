@@ -72,6 +72,16 @@ def valid_mac(mac):
         not all(int(num, 16) == 255 for num in mac.rstrip().split(':'))
 
 
+def is_safe_addon_id(addon_id):
+    """ Returns True if the addon ID only has characters that are safe to use in paths and shell commands. """
+    return isinstance(addon_id, str) and re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', addon_id) is not None
+
+
+def is_safe_url(url):
+    """ Returns True if this is a http(s) URL which only has characters that are safe to use in shell commands. """
+    return isinstance(url, str) and re.fullmatch(r'https?://[A-Za-z0-9._~:/@+,=%-]+', url) is not None
+
+
 def is_a_number(s):
     """ Returns True is string is a number. """
     try:
@@ -173,7 +183,7 @@ def run_command(cmd, timeout_seconds=60):
             
             #if type(result_string) != 'str':
             #    result_string = result_string.decode('UTF-8')
-            #print("command ran succesfully")
+            #print("command ran successfully")
             return result_string #p.stdout.decode('UTF-8') #.decode('utf-8')
             #yield("Command success")
         else:
@@ -203,7 +213,7 @@ def run_command_with_lines(command):
                 
         # This ensures the process has completed, AND sets the 'returncode' attr
         while p.poll() is None:                                                                                                                                        
-            sleep(.1) #Don't waste CPU-cycles
+            time.sleep(.1) #Don't waste CPU-cycles
         # Empty STDERR buffer
         err = p.stderr.read()
         if p.returncode == 0:

@@ -141,6 +141,7 @@
 			this.content_el = null;
 			
 			this.installing_addons_queue = {};
+			this.restarted_addons = {}; // addons that were restarted after an update, with the request_timestamp of that update
 			this.busy_installing_addon = null;
 			
 			// Developer tab
@@ -583,7 +584,7 @@
 								const addons_size_gb = Math.round(this.total_addons_size/100000) / 10;
 								const other_data_gb = user_partition_space - (addons_size_gb + free_disk_gb);
 						
-		                        if(free_disk_gb < 1){ // less than a gigabyte of space remaning
+		                        if(free_disk_gb < 1){ // less than a gigabyte of space remaining
 		                            if(this.debug && location.pathname == '/extensions/candleappstore'){
 		                                console.log("candle store debug: low disk space");
 		                            }
@@ -835,22 +836,23 @@
 								
 									// Update complete
 									if(
-                                        typeof details.done_timestamp != 'undefined' &&
-                                        details.done_timestamp != null &&
-										typeof details.update == 'boolean' && 
-										details.update == true && 
+                                        (
+											(typeof details.done_timestamp == 'number' && (details.update == true || details.was_enabled == true)) ||
+											(typeof details.failed_timestamp == 'number' && details.was_enabled == true)
+										) &&
 										typeof this.api_addons_data[x].enabled == 'boolean' && 
 										this.api_addons_data[x].enabled == false &&
-										typeof details.restarted_after_update == 'undefined' 
+										typeof details.restarted_after_update == 'undefined' &&
+										this.restarted_addons[addon_id] != details.request_timestamp // details gets replaced on every poll, so this is remembered separately
 									){
 										if(this.debug){
 											console.log("candle store debug: re-enabling addon after update:  addon_id: ", addon_id);
 										}
-										this.installing_addons_queue[addon_id]['restarted_after_update'] = false;
+										this.restarted_addons[addon_id] = details.request_timestamp;
 										
                                         // remove the item from the list in the UI
                                         const updated_item_el = this.view.querySelector('div.extension-candleappstore-item[data-addon-id="' + addon_id + '"]');
-                                        if(updated_item_el){
+                                        if(updated_item_el && typeof details.done_timestamp == 'number'){
                                             updated_item_el.remove();
                                         }
 										window.API.setAddonSetting( addon_id, true)
@@ -858,12 +860,18 @@
 											if(this.debug){
 												console.log("candle store debug: re-enabling addon after update: result: ", result);
 											}
-											this.installing_addons_queue[addon_id]['restarted_after_update'] = true;
+											return window.API.postJson(
+												`/extensions/candleappstore/api/ajax`,
+												{'action':'addon_restarted','addon_id':addon_id}
+											).catch((err) => {
+												console.error("candle store: could not store that the addon was restarted: ", addon_id, err);
+											});
                                         })
 										.catch((err) => {
 											if(this.debug){
 												console.error("candle store debug: caught error re-enabling addon after update: ", addon_id, err);
 											}
+											delete this.restarted_addons[addon_id]; // try again on the next poll
 										})
 										
 									}
@@ -930,6 +938,15 @@
 							
 								const addon_progress_bar_el = addon_item_el.querySelector('.extension-candleappstore-installing-item-progress-bar');
 								if(addon_progress_bar_el){
+									
+									// The same addon may be installed or updated again, in which case the previous result should disappear
+									if(typeof details.done_timestamp != 'number'){
+										addon_progress_bar_el.style.background = '';
+										const previous_options_el = addon_item_el.querySelector('.extension-candleappstore-installing-item-options-container');
+										if(previous_options_el){
+											previous_options_el.remove();
+										}
+									}
 							
 									if(typeof details.done_timestamp == 'number'){
 										addon_progress_bar_el.style.width = '100%';
@@ -947,7 +964,7 @@
 											}
 										}
 									
-										// Show big buttons with opions on what to do next after the addon has been installed/updated.
+										// Show big buttons with options on what to do next after the addon has been installed/updated.
 										let installed_addon_options_el = addon_item_el.querySelector('.extension-candleappstore-installing-item-options-container');
 										if(!installed_addon_options_el){
 											installed_addon_options_el = document.createElement('div');
@@ -1046,7 +1063,7 @@
 																console.error("candle store debug: caught error calling addon load: ", err);
 															}
 															enable_addon_button_el.classList.remove('extension-candleappstore-faded');
-															//this.flash_message('An error occured. Try restarting your controller.');
+															//this.flash_message('An error occurred. Try restarting your controller.');
 														
 												            window.API.getInstalledAddons()
 															.then((info) => {
@@ -1474,7 +1491,7 @@
                             console.log("candle store debug: get_cloud_addon_data: found the matching addon");
                         }
                         
-                        // Try gettting the optimal downlood for this architecture and putting it in place of the old data
+                        // Try getting the optimal downlood for this architecture and putting it in place of the old data
                         
                             
                                 
@@ -1747,7 +1764,7 @@
                                 
 	                                    for(let p = 0; p < packs.length; p++){
 	                                        if(typeof packs[p]['architecture'] != 'undefined'){
-	                                            if(packs[p]['architecture'] == system_architecture || arm64_available == false){ // if arm64 is not avaiable, then a 32 bit package will have to do
+	                                            if(packs[p]['architecture'] == system_architecture || (arm64_available == false && packs[p]['architecture'] != 'linux-arm64')){ // if arm64 is not available, then a 32 bit package will have to do
 	                                                if(this.debug){
 	                                                    console.log("candle store debug: get_cloud_addon_data: found useful package for prefix: ", prefix);
 	                                                }
@@ -1790,14 +1807,14 @@
 	                                                        continue;
 	                                                    }
 												
-	                                                    if(node20_available && (packs[p]['url'].indexOf('v18') != -1 || packs[p]['url'].indexOf('v12'))){
+	                                                    if(node20_available && (packs[p]['url'].indexOf('v18') != -1 || packs[p]['url'].indexOf('v12') != -1)){
 	                                                        if(this.debug){
 	                                                            console.log("candle store debug: A node 20 version is available, but this is not it. Skipping.");
 	                                                        }
 	                                                        continue;
 	                                                    }
 														
-	                                                    // TODO: node prefered version checking. It should generally prefer version 12.
+	                                                    // TODO: node preferred version checking. It should generally prefer version 12.
 	                                                    if(node12_available && node24_available == false && node20_available == false){ //  && packs[p]['url'].indexOf('v12') == -1
 	                                                        if(this.debug){
 	                                                            console.log("candle store debug: Only a node 12 version is available. Taking whatever download URL is available ", packs[p]['url']);
@@ -1918,7 +1935,7 @@
                         this.view.innerHTML = "";
                         if(this.log_poll_interval){
                             clearInterval(this.log_poll_interval);
-                            this.log_poll_interval == null
+                            this.log_poll_interval = null;
                         }
                     }
                 },5000);
@@ -1945,7 +1962,7 @@
 			try{
 				if(this.log_poll_interval){
 					clearInterval(this.log_poll_interval);
-	                this.log_poll_interval == null
+	                this.log_poll_interval = null;
 				}
 			}
 			catch(err){
@@ -2287,7 +2304,7 @@
                     
                 }
                 else{
-                    this.flash_message("The passwords didn't match");
+                    this.flash_message("Please enter your email address and password");
                 }
                 
 			});
@@ -2470,10 +2487,12 @@
             
             
             // Update all button
+            /*
             this.view.querySelector('#extension-candleappstore-update-all-button').addEventListener('click', (event) => {
                 //console.log("update all button clicked");
                 this.update_all();
             });
+            */
             
             // Go to "add things" screen when addon was just installed
             //
@@ -2537,7 +2556,7 @@
                         
                         if(typeof result.enabled != "undefined"){
                             this.installed.push(addon_id);
-                            console.log("addon installed succesfully: " + addon_id);
+                            console.log("addon installed successfully: " + addon_id);
                             if(result.enabled == true){
                                 console.log("- addon seems to be enabled");
                     
@@ -2644,8 +2663,6 @@
                     return;
                 }
                 
-                review_save_button.style.display = 'none';
-                
                 review_response.innerHTML = "";
                 auth_response.innerHTML = "";
                 
@@ -2672,6 +2689,8 @@
                     //console.log(parameters);
                     const url = "rate.php";
                     //console.log(url);
+                    
+                    review_save_button.style.display = 'none';
                     
                     this.get_data(url, parameters)
                     .then(response => {
@@ -2715,7 +2734,7 @@
                     .catch((e) => {
     					console.log("candle store: connection error while saving rating: ", e);
                         review_save_button.style.display = 'inline-block';
-                        this.flash_message("A connection error occured, please try again.");
+                        this.flash_message("A connection error occurred, please try again.");
     				});
                 }
                 else{
@@ -2729,6 +2748,7 @@
             review_cancel_button.addEventListener('click', (event) => {
                 //console.log("review cancel button clicked");
                 review_container.style.display = "none";
+                this.view.querySelector('#extension-candleappstore-review-tip').style.display = 'block';
             });
             
             
@@ -3298,7 +3318,7 @@
 				let first_addon_to_update = 'candleappstore';
 				if(typeof this.addons_to_update_full['candleappstore'] == 'undefined'){
 					// ...or a random addon from the list. This ensures that is case an addon can't update properly, at least on a fresh attempt a different addon might get through
-					first_addon_to_update = Math.floor(Math.random() * (this.addons_to_update.length - 1));
+					first_addon_to_update = this.addons_to_update[Math.floor(Math.random() * this.addons_to_update.length)];
 				}
                 if(typeof this.addons_to_update_full[first_addon_to_update] != 'undefined'){
                     let checksum = null;
@@ -3311,7 +3331,7 @@
                 }
                 else{
                     if(this.debug){
-                        console.error("candle store debug: could not find first_addon_to_update in addons_to_update_full.  first_addon_to_update,this.addons_to_update,addons_to_update_full: ", first_addon_to_update, this.addons_to_update, addons_to_update_full);
+                        console.error("candle store debug: could not find first_addon_to_update in addons_to_update_full.  first_addon_to_update,this.addons_to_update,addons_to_update_full: ", first_addon_to_update, this.addons_to_update, this.addons_to_update_full);
                     }
                 }
                 
@@ -3322,7 +3342,7 @@
 						setTimeout(() => {
                             if(typeof this.addons_to_update_full[next_addon_to_update] != 'undefined' && typeof this.addons_to_update_full[next_addon_to_update]['url'] == 'string'){
                                 let another_checksum = null;
-                                if(typeof this.addons_to_update_full[next_addon_to_update]['checksum'] == 'string' == 'string' && typeof this.addons_to_update_full[next_addon_to_update]['checksum'] != ''){
+                                if(typeof this.addons_to_update_full[next_addon_to_update]['checksum'] == 'string' && this.addons_to_update_full[next_addon_to_update]['checksum'] != ''){
                                     another_checksum = this.addons_to_update_full[next_addon_to_update]['checksum'];
                                 }
                                 this.request_install(next_addon_to_update, this.addons_to_update_full[next_addon_to_update]['url'], another_checksum, true); 
@@ -3361,7 +3381,7 @@
                     window.API.updateAddon( cloud_addon_data.addon_id, cloud_addon_data.download_url, cloud_addon_data.checksum )
                     .then((result) => {
 						if(this.debug){
-							console.log('candle store debug: update_all: addon updated succesfully: ', cloud_addon_data.addon_id);
+							console.log('candle store debug: update_all: addon updated successfully: ', cloud_addon_data.addon_id);
 						}
                         this.addons_to_update = this.addons_to_update.filter(e => e !== cloud_addon_data.addon_id);
                 		
@@ -3393,7 +3413,7 @@
         				if(this.debug){
 							console.error("candle store debug: update addons loop caught error: ", err);
 						}
-                        this.view.querySelector('#extension-candleappstore-updates-list').innerHTML = "A connection error occured while updating all addons";
+                        this.view.querySelector('#extension-candleappstore-updates-list').innerHTML = "A connection error occurred while updating all addons";
                         document.body.classList.remove("extension-candleappstore-busy-updating-all");
                         this.view.querySelector('#extension-candleappstore-update-all-button').style.display = 'block';
                         this.updating_all = false
@@ -3588,7 +3608,7 @@
                                 
                                 if(page == 'installed' && info == 'name'){
                                     text += '<span class="extension-candleappstore-basic-version">' + data[i]['version'] + '</span>';
-                                    text = '<img src="/extensions/candleappstore/web_cache/icons/' + addon_id + '/menu-icon.svg" alt="' + data[i][info] + ' icon" class="extension-candleappstore-installed-addon-icon" width="24" height="24"  onload="(function(){this.style.display=\'inline-block\'}).call(this)" onerror="(function(){this.style.display=\'none\'}).call(this)"> ' + text;
+                                    text = '<img src="/extensions/candleappstore/web_cache/icons/' + addon_id + '/menu-icon.svg" alt="' + escape_html(data[i][info]) + ' icon" class="extension-candleappstore-installed-addon-icon" width="24" height="24"  onload="(function(){this.style.display=\'inline-block\'}).call(this)" onerror="(function(){this.style.display=\'none\'}).call(this)"> ' + text;
 									
                                     try{
                                         if(typeof this.addon_sizes[addon_id] != 'undefined'){
@@ -3838,9 +3858,6 @@
 											restart_addon_button_el.setAttribute('data-current_version', my_data['version']);
 											restart_addon_button_el.textContent = 'Restart';
 											
-											if(typeof this.pre_release_addons[release_addon_id] == 'string'){
-												restart_addon_button_el.textContent = this.pre_release_addons[release_addon_id];
-											}
 											
 			            					restart_addon_button_el.addEventListener('click', (event) => {
 			                                    event.stopImmediatePropagation();
@@ -3977,8 +3994,12 @@
 											
 														}
 														else{
-															return null;
-														}
+																	// Nothing was installed, so start the addon again if it was running
+																	if(my_data['enabled']){
+																		return window.API.setAddonSetting( release_addon_id, true);
+																	}
+																	return null;
+																}
 
 									    	        })
 													.then((result) => {
@@ -3995,6 +4016,11 @@
 									                    if(this.debug){
 									                        console.error("candle store debug: error calling addon api for install_normal_release: ", err);
 									                    }
+															if(my_data['enabled']){
+																window.API.setAddonSetting( release_addon_id, true).catch((err) => {
+																	console.error("candle store: could not start addon again: ", release_addon_id, err);
+																});
+															}
 														normal_release_check_button_el.classList.remove('extension-candleappstore-busy-updating');
 														normal_release_check_button_el.classList.remove('extension-candleappstore-pointer-events-none');
 									    	        });	
@@ -4665,8 +4691,8 @@
                 if(this.debug){
                     console.log("Appstore debug: Manual uninstall: removed addon? ", body);
                 }
-                if(typeof body.addon_dirs != 'undefined'){
-                    this.installed = body.addon_dirs;
+                if(Array.isArray(body.installed)){
+                    this.installed = body.installed;
                 }
                 document.getElementById('extension-candleappstore-broken-addons-tip').style.display = 'block';
             
@@ -4768,7 +4794,7 @@
 						
 								const previously_installed_version_url = document.createElement('span');
 								previously_installed_version_url.classList.add('extension-candleappstore-previously-installed-item-url');
-								previously_installed_version_date.textContent = this.previously_installed_versions[addon_id][pa]['addon_url'].split("/").pop();
+								previously_installed_version_url.textContent = this.previously_installed_versions[addon_id][pa]['addon_url'].split("/").pop();
 								previously_installed_version_item.appendChild(previously_installed_version_url);
 						
 								previously_installed_version_item.addEventListener('click', () => {
@@ -4789,7 +4815,7 @@
 				}
 				catch(err){
 					if(this.debug){
-						console.error('candle store debug: caught error creating previously instaled versions list: ', err);
+						console.error('candle store debug: caught error creating previously installed versions list: ', err);
 					}
 				}
 				
@@ -4842,7 +4868,7 @@
                 
                 // Description
                 if(typeof data.description != 'undefined'){
-                    this.view.querySelector('#extension-candleappstore-selected-description').innerHTML = data.description;
+                    this.view.querySelector('#extension-candleappstore-selected-description').innerText = plain_text(data.description);
                 }
                 else{
                     this.view.querySelector('#extension-candleappstore-selected-description').innerHTML = "...";
@@ -4850,7 +4876,7 @@
                 
                 // Author
                 if(typeof data.author != 'undefined'){
-                    this.view.querySelector('#extension-candleappstore-selected-author').innerHTML = data.author;
+                    this.view.querySelector('#extension-candleappstore-selected-author').innerText = plain_text(data.author);
                 }
                 else{
                     this.view.querySelector('#extension-candleappstore-selected-author').innerHTML = "...";
@@ -4947,7 +4973,7 @@
                     //console.log("this.installed: ", this.installed);
                     var installed = false;
                     
-					const review_tip_el = this.view.querySelector('extension-candleappstore-review-tip');
+					const review_tip_el = this.view.querySelector('#extension-candleappstore-review-tip');
                     if(this.installed.indexOf(addon_id) != -1){
                         installed = true;
                         if(review_tip_el){
@@ -5256,7 +5282,7 @@
                             
                                         if(typeof result.enabled != "undefined"){
                                             if(this.debug){
-												console.log("addon installed succesfully");
+												console.log("addon installed successfully");
 											}
                                             this.installed.push(data['versions'][v]["addon_id"]);
                                             if(result.enabled == true){
@@ -5476,7 +5502,7 @@
                         
                                     if(typeof result.enabled != "undefined"){
                                         if(this.debug){
-											console.log("addon installed succesfully");
+											console.log("addon installed successfully");
 										}
                                         this.installed.push(data['versions'][v]["addon_id"]);
                                         if(result.enabled == true){
@@ -5580,7 +5606,7 @@
     
                             if(this.exhibit_mode){
                                 console.log("Cannot uninstall while in exhibit mode");
-                                this.flash_message('Settings uninstall addons while in exhibit mode');
+                                this.flash_message('Sorry, cannot uninstall addons while in exhibit mode');
 		
                                 return;
         
@@ -5655,8 +5681,8 @@
                                         if(this.debug){
                                             console.log("candle store debug: Uninstall: removed addon data dir? ", body);
                                         }
-                                        if(typeof body.addon_dirs != 'undefined'){
-                                            this.installed = body.addon_dirs;
+                                        if(Array.isArray(body.installed)){
+                                            this.installed = body.installed;
                                         }
                 
                         			})
@@ -5670,6 +5696,9 @@
         							if(this.debug){
 										console.log("candle store debug: caught error in uninstallation: ", err);
 									}
+									this.view.querySelector('#extension-candleappstore-busy-uninstalling').style.display = 'none';
+									this.view.querySelector('#extension-candleappstore-selected-main').style.display = 'block';
+									this.flash_message('Could not uninstall the addon. Please try again.');
         						});
                             }
 
@@ -5881,7 +5910,7 @@
                                         //var t = document.createTextNode( htmlDecode() );
                                         //target_element.appendChild(t);
                                     
-                                        target_element.innerHTML = data['ratings'][i][info];
+                                        target_element.innerText = plain_text(data['ratings'][i][info]);
                                     }
                                 
                                     //}
@@ -6094,7 +6123,7 @@
                                 break;
                             }
                         }
-                        if(addon_settings_schema == {}){
+                        if(api_data == null){
                             form.innerHTML = '<span class="extension-candleappstore-error">Error, could not load settings</span>';
                             return;
                         }
@@ -6192,14 +6221,14 @@
                     
                             // LABEL
                             var l = document.createElement("label");
-                            l.for = info;
+                            l.htmlFor = 'extension-candleappstore-settings-setting-' + this.makeSafeForCSS(info);
 							const cleaned_label = info.replaceAll('_',' ');
                             var t = document.createTextNode(cleaned_label);
                             l.appendChild(t); // append text to label
                 
-                            if(info.indexOf('atitude') != -1 || info.indexOf('ontitude') != -1 || info.toLowerCase() == 'lat' || info.toLowerCase() == 'lon'){
+                            if(info.indexOf('atitude') != -1 || info.indexOf('ongitude') != -1 || info.toLowerCase() == 'lat' || info.toLowerCase() == 'lon'){
                                 if(this.debug){
-                                    console.log("candle store debug: detected lat/lon input, inout name: ", info);
+                                    console.log("candle store debug: detected lat/lon input, input name: ", info);
                                 }
                                 this.view.querySelector('#extension-candleappstore-settings-geo-tip').style.display = 'block';
                             }
@@ -6399,8 +6428,13 @@
                                     if(info.toLowerCase() == 'authorization token' || info.toLowerCase() == 'accessToken'){
                                         d.classList.add('extension-candleappstore-hidden-setting'); 
                                     }
-                        
-                                    if(info.toLowerCase() == 'background color' && this.developer == false){
+                                    
+                                    //if(info.toLowerCase() == 'background color' && this.developer == false){
+                                    //    input_type = 'color';
+                                    //}
+                                    //else
+                                    
+                                    if(info.endsWith(' color') || info.endsWith('_color') || info.endsWith('-color')){
                                         input_type = 'color';
                                     }
                                     
@@ -6478,7 +6512,7 @@
                                         //xd.classList.add('extension-candleappstore-settings-permission-setting');
                         
                                         var xl = document.createElement("label");
-                                        xl.for = this.makeSafeForCSS(info) + "-permission";
+                                        xl.htmlFor = this.makeSafeForCSS(info) + "-permission";
                                         var xt = document.createTextNode("Access to your things");
                                         xl.appendChild(xt); // append text to label
                     
@@ -6488,6 +6522,7 @@
                                         //console.log("should create permission enum");
                                         var xs = document.createElement("select");
                                         xs.name = this.makeSafeForCSS(info) + "-permission";
+                                        xs.id = xs.name;
                         
                 						//const property_lists = this.get_property_lists(this.all_things[thing]['properties']);
                 						//console.log("property lists:");
@@ -6634,7 +6669,7 @@
                         }); // end of looping over settings
                         
                 
-                        // ADD SETTINGS SAVE BUTON
+                        // ADD SETTINGS SAVE BUTTON
                         var b = document.createElement("button");
                         b.classList.add('extension-candleappstore-settings-save-button');
                         b.classList.add('extension-candleappstore-button');
@@ -6676,8 +6711,11 @@
                             
                                     }
                                     
-                                    else if( addon_settings_props[info]['type'] == 'number'){
+                                    else if( addon_settings_props[info]['type'] == 'number' || addon_settings_props[info]['type'] == 'integer'){
                                         var value = parseFloat(target_element.value);
+                                        if(addon_settings_props[info]['type'] == 'integer'){
+                                            value = Math.round(value);
+                                        }
                                         if(this.debug){
                                             console.log("number value: ", value);
                                         }
@@ -6688,7 +6726,9 @@
                                             missing_value = true;
                                             target_element.classList.add("extension-candleappstore-settings-empty-warning"); 
                                         }
-                                        new_data[info] = value;
+                                        if(!isNaN(value)){ // an optional number that was left empty is not stored
+                                            new_data[info] = value;
+                                        }
                                         
                                     }
                                     
@@ -6706,6 +6746,7 @@
                                             console.log("candle store debug: fell through, likely a string type: ", addon_settings_props[info]['type'] + " value: ", value);
                                         }
                                         // If the background color is black, set the background to none.
+                                        
                                         if(css_element_id == 'extension-candleappstore-settings-setting-backgroundcolor'){
                                             //console.log("checking color value: ", value);
                                             if(value == '#000000' || value == '#ffffff'){
@@ -6716,7 +6757,7 @@
                                         
                                         if( target_element.required && value == "" ){
                                             if(this.debug){
-                                                console.log("andle store debug: warning, required value was not filled");
+                                                console.log("candle store debug: warning, required value was not filled");
                                             }
                                             missing_value = true;
                                             target_element.classList.add("extension-candleappstore-settings-empty-warning"); 
@@ -6738,7 +6779,7 @@
                     
                             if(missing_value == false){
                         
-                                //console.log("WILLL SAVE NEW ADDONS SETTINGS:");
+                                //console.log("WILL SAVE NEW ADDONS SETTINGS:");
                                 //console.log(new_data);
                         
                                 settings_container.classList.add("extension-candleappstore-busy");
@@ -6800,7 +6841,7 @@
                         if(this.debug){
                             console.log("candle store debug: caught error in get addon config: ", err);
 						}
-						this.flash_message('Connection error, could not load setting. PLease try again.');
+						this.flash_message('Connection error, could not load settings. Please try again.');
 						
     				});
 				})
@@ -6859,7 +6900,7 @@
 	                    window.API.updateAddon( addon_id, download_url, checksum )
 	                    .then((result) => {
 							if(this.debug){
-								console.log('candle store debug: request_install: gateway method: update: addon updated succesfully: ', addon_id);
+								console.log('candle store debug: request_install: gateway method: update: addon updated successfully: ', addon_id);
 							}
 	                        this.addons_to_update = this.addons_to_update.filter(e => e !== addon_id);
                 		
@@ -6894,7 +6935,7 @@
 	        				if(this.debug){
 								console.error("candle store debug: update addons loop caught error: ", err);
 							}
-	                        this.view.querySelector('#extension-candleappstore-updates-list').innerHTML = "A connection error occured while updating all addons";
+	                        this.view.querySelector('#extension-candleappstore-updates-list').innerHTML = "A connection error occurred while updating all addons";
 	                        document.body.classList.remove("extension-candleappstore-busy-updating-all");
 	                        this.view.querySelector('#extension-candleappstore-update-all-button').style.display = 'block';
 	                        this.updating_all = false
@@ -6913,7 +6954,7 @@
             
 	                        if(typeof result.enabled != "undefined"){
 	                            if(this.debug){
-									console.log("addon installed succesfully");
+									console.log("addon installed successfully");
 								}
 	                            this.installed.push(addon_id);
 	                            if(result.enabled == true){
@@ -6935,7 +6976,7 @@
 	                            this.flash_message('Error: could not install');
 	                        }
         
-	                        this.update_after_install({'addon_in':addon_id});
+	                        this.update_after_install({'addon_id':addon_id});
                 
 	                        // Remove addon name from being installed list
 	                        for (var t = this.addons_being_installed.length-1; t >= 0; t--) {
@@ -6949,14 +6990,14 @@
 	                        }
 	                        this.update_addon_settings_defaults();
 						
-							this.flash_message("Addon installation complete: " + str(addon_id));
+							this.flash_message("Addon installation complete: " + addon_id);
                         
 						}).catch((err) => {
 							if(this.debug){
 								console.log("candle store debug: installation catch (error?): ", err);
 							}
 						
-							this.flash_message("Addon installation failed: " + str(addon_id));
+							this.flash_message("Addon installation failed: " + addon_id);
 	                        //document.getElementById("extension-candleappstore-busy-installing").style.display = 'none';
 	                        //document.getElementById("extension-candleappstore-installation-failed").style.display = 'block';
                 
@@ -6979,6 +7020,29 @@
 				//
 				else{
 					
+					// Without a checksum the download cannot be verified. Stop here, before the addon is stopped.
+					if(typeof checksum != 'string' || checksum == ''){
+						this.flash_message('Cannot install ' + addon_id + ': its checksum is missing, so the download cannot be verified');
+						if(update){
+							this.generate_overview('updates');
+						}
+						return;
+					}
+				
+					let was_enabled = false;
+				
+					// If the request failed, start the addon again if it was stopped
+					const undo_stop = () => {
+						if(was_enabled){
+							window.API.setAddonSetting( addon_id, true).catch((err) => {
+								console.error("candle store: could not start addon again: ", addon_id, err);
+							});
+						}
+						if(update){
+							this.generate_overview('updates');
+						}
+					}
+				
 					// Use the Candle install method
 					const really_request_install = () => {
 						window.API.postJson(
@@ -6988,7 +7052,8 @@
 								'addon_id':addon_id,
 								'addon_url':download_url,
 								'addon_checksum':checksum,
-								'update':update
+								'update':update,
+								'was_enabled':was_enabled
 							}
 						)
 			            .then((body) => {
@@ -7014,6 +7079,7 @@
 							}
 							else{
 								this.flash_message('Error, failed to add ' + addon_id + ' to install queue');
+								undo_stop();
 							}
 						})
 						.catch((err) => {
@@ -7021,6 +7087,7 @@
 								console.error("candle store debug: really_request_install: caught error requesting installation of addon: ", err);
 							}
 							this.flash_message('Failed to request addon installation - connection error?');
+							undo_stop();
 		                    //document.getElementById("extension-candleappstore-developer-busy-installing-app").style.display = 'none';
 		    			});
 					}
@@ -7043,6 +7110,7 @@
 									console.log("candle store debug: request_install: this addon is already installed, so also setting it to disabled: ", addon_id);
 								}
 								already_installed = true;
+								was_enabled = (this.api_addons_data[ci]['enabled'] == true);
 								break
 							}	
 						}
@@ -7161,7 +7229,7 @@
                                 
                                     // add a new span tag after each colon
                                     for(var x = 0; x < line_array.length; x++){
-                                        chunked_line += '<span>' + line_array[x];
+                                        chunked_line += '<span>' + escape_html(line_array[x]);
                                     
                                         // Restore the colon
                                         if(x < line_array.length - 1){
@@ -7369,7 +7437,10 @@
 			if(typeof message == 'string' && message.length){
 				const flash_message_el = this.view.querySelector('#extension-candleappstore-flash-message-container');
 				if(flash_message_el){
-					flash_message_el.innerHTML = '<h3>' + message + '</h3>';
+					flash_message_el.innerHTML = '';
+					const flash_message_text_el = document.createElement('h3');
+					flash_message_text_el.textContent = plain_text(message);
+					flash_message_el.appendChild(flash_message_text_el);
 					setTimeout(() => {
 						flash_message_el.innerHTML = '';
 					},3000);
@@ -7498,6 +7569,20 @@
     
     
     
+    // Removes any HTML tags, so that text from elsewhere cannot run code in this page
+    function plain_text(value){
+        if(value == null){
+            return '';
+        }
+        const html = String(value).replace(/<br\s*\/?>/gi, '\n');
+        return new DOMParser().parseFromString(html, 'text/html').body.textContent;
+    }
+    
+    // The & is left as it is, because linkify needs to be able to recognise complete URLs
+    function escape_html(value){
+        return String(value).replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+    }
+    
     function linkify(string, output_domains){ // output_domains should be a boolean. If false it shows LINK, otherwise the domain as the link text
         //console.log("linkify: output_domains: ", output_domains);
         
@@ -7506,7 +7591,7 @@
             show_domains = output_domains;
         }
         
-        string = string.replace('(gateway >= 0.9.0 only)', '');
+        string = escape_html(plain_text(string).replace('(gateway >= 0.9.0 only)', ''));
         
         // URL's
         var urls = string.match(/(((ftp|https?):\/\/)[\-\w@:%_\+.~#?,&\/\/=]+)/g);

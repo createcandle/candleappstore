@@ -15,6 +15,7 @@ if lib_path not in sys.path:
 import re
 import json
 import time
+import shlex
 import socket
 #import asyncio
 #import logging
@@ -34,7 +35,7 @@ from .util import *
 try:
     from .candleappstore_api_handler import *
 except Exception as ex:
-    print("Unable to load CandleappstoreAPIHandler (which is used for UI extention): " + str(ex))
+    print("Unable to load CandleappstoreAPIHandler (which is used for UI extension): " + str(ex))
 
 
 _TIMEOUT = 3
@@ -92,7 +93,10 @@ class CandleappstoreAdapter(Adapter):
             fresh_candle_version = str(run_command('cat ' + str(self.boot_path) + '/candle_version.txt')).strip().rstrip()
             if '.' in fresh_candle_version:
                 self.candle_version = fresh_candle_version
-                self.candle_mayor_version
+                try:
+                    self.candle_mayor_version = int(fresh_candle_version.split('.')[0])
+                except Exception as ex:
+                    print("Error: could not get major version from candle version: " + str(ex))
         
         # Exhibit mode
         self.exhibit_mode = False
@@ -103,6 +107,7 @@ class CandleappstoreAdapter(Adapter):
         self.busy_installing_addon = None
         self.installing_addons_queue = {}
         self.busy_installing_addon_from_url = False
+        self.failed_web_cache_downloads = {} # remembers when downloading a file for the web cache failed, to avoid retrying too often
         self.pre_release_addons = {} # Keeps track of which addons were upgraded to a pre-release version during this session.
         # TODO: store this is persistent data, and then compare versions in the UI
         
@@ -402,7 +407,7 @@ class CandleappstoreAdapter(Adapter):
                 with open(self.persistence_file_path, "r") as f:
                     self.persistent_data = json.load(f)
                     if self.DEBUG:
-                        print("Persistence data was loaded succesfully.")
+                        print("Persistence data was loaded successfully.")
             else:
                 print("warning, no persistent data was found. If you just installed the add-on then this is normal.")
                 first_run = True
@@ -437,7 +442,7 @@ class CandleappstoreAdapter(Adapter):
             #        print("addons was not in persistent data, adding it now.")
             #    self.persistent_data['addons'] = {}
             
-            # Permisisons not currently used anymore?
+            # Permissions not currently used anymore?
             if 'permissions' not in self.persistent_data:
                 self.persistent_data['permissions'] = {}
                 
@@ -621,6 +626,14 @@ class CandleappstoreAdapter(Adapter):
                 print("Debugging enabled")        
 
 
+        if 'App store server' in config:
+            app_store_server = str(config['App store server']).strip()
+            # Addresses on candlesmarthome.com are skipped, because a stored setting may hold an outdated address. The built-in one is used instead.
+            if app_store_server.startswith('http') and 'candlesmarthome.com' not in app_store_server:
+                self.app_store_url = app_store_server.rstrip('/') + '/'
+                if self.DEBUG:
+                    print("-App store server is set in config: " + str(self.app_store_url))
+
         if 'Keep addon data when uninstalling' in config:
             if self.DEBUG:
                 print("-Keep addon data when uninstalling preference was in config: " + str(config['Keep addon data when uninstalling']))
@@ -722,23 +735,28 @@ class CandleappstoreAdapter(Adapter):
                                 if self.DEBUG:
                                     print("\nERROR, missing failed_timestamp from installing_addons_queue somehow. Candidate: ", candidate)
                                 del self.installing_addons_queue[candidate]
+                                continue
                             
+                            # An addon that was stopped in order to update it stays in the list until the UI has restarted it, for up to a day
+                            keep_for_seconds = 0
+                            if self.installing_addons_queue[candidate].get('was_enabled') == True and not self.installing_addons_queue[candidate].get('restarted_after_update'):
+                                keep_for_seconds = 86400
                             
                             if isinstance(self.installing_addons_queue[candidate]['done_timestamp'],(int, float)):
-                                if int(self.installing_addons_queue[candidate]['done_timestamp']) < time.time() - 3600:
+                                if int(self.installing_addons_queue[candidate]['done_timestamp']) < time.time() - max(3600, keep_for_seconds):
                                     if self.DEBUG:
                                         print("removing item from installing_addons_queue because it was completed over an hour ago: ", candidate)
                                     del self.installing_addons_queue[candidate]
                                 continue
                             
                             if isinstance(self.installing_addons_queue[candidate]['failed_timestamp'],(int, float)) and self.installing_addons_queue[candidate]['failed_timestamp'] != 0:
-                                if int(self.installing_addons_queue[candidate]['failed_timestamp']) < time.time() - 120:
+                                if int(self.installing_addons_queue[candidate]['failed_timestamp']) < time.time() - max(120, keep_for_seconds):
                                     if self.DEBUG:
                                         print("removing item from installing_addons_queue that failed over 2 minutes ago")
                                     del self.installing_addons_queue[candidate]
                                 else:
                                     if self.DEBUG:
-                                        print("skipping installation of addon whose installation has already failed less than 2 minutes ago: ", candidate, self.installing_addons_queue[candidate])
+                                        print("skipping installation of addon whose installation has already failed recently: ", candidate, self.installing_addons_queue[candidate])
                                 continue
                             
                             if 'request_timestamp' in self.installing_addons_queue[candidate] and int(self.installing_addons_queue[candidate]['request_timestamp']) < timestamp_to_beat:
@@ -749,13 +767,14 @@ class CandleappstoreAdapter(Adapter):
                                     if self.DEBUG:
                                         print("this addon installation was requested over two hours ago, and somehow still hasn't started downloading? Removing it: ", candidate)
                                     del self.installing_addons_queue[candidate]
+                                    continue
                                 
                                 timestamp_to_beat = int(self.installing_addons_queue[candidate]['request_timestamp'])
                                 should_install_this_addon = candidate
                         
                         if should_install_this_addon != None:
                             if self.DEBUG:
-                                print("clock selected a candidate addon to install next: ", candidate, self.installing_addons_queue[candidate])
+                                print("clock selected a candidate addon to install next: ", should_install_this_addon, self.installing_addons_queue[should_install_this_addon])
                     
                     if should_install_this_addon != None:
                         self.install_addon(should_install_this_addon)
@@ -766,11 +785,11 @@ class CandleappstoreAdapter(Adapter):
             
 
 
-    def install_addon(self,addon_id,addon_url=None,addon_checksum=None,update=False):
+    def install_addon(self,addon_id,addon_url=None,addon_checksum=None,update=False,was_enabled=False):
         if self.DEBUG:
             print("\n\n+\nin install_addon.  \naddon_id: ", addon_id, "\naddon_url: ", addon_url, "\naddon_checksum: ", addon_checksum, "\nupdate: ", update, "\n")
             
-        if isinstance(addon_id,str) and len(addon_id) > 1:
+        if is_safe_addon_id(addon_id) and len(addon_id) > 1:
             try:
                 
                 already_installed = False
@@ -794,13 +813,21 @@ class CandleappstoreAdapter(Adapter):
                 tar_name = None
                 addon_tar_path = None
                 already_tar_in_work_dir = False
-                if isinstance(addon_url,str) and addon_url.startswith('http') and (addon_url.endswith('.tgz') or addon_url.endswith('.tar.gz') ):
+                if is_safe_url(addon_url) and (addon_url.endswith('.tgz') or addon_url.endswith('.tar.gz') ):
                     tar_name = os.path.basename(addon_url)
                     addon_tar_path = os.path.join(self.work_dir, tar_name)
                     if self.DEBUG:
                         print("install_addon: addon_tar_path: ", addon_tar_path)
                     if os.path.isfile(addon_tar_path):
                         already_tar_in_work_dir = True
+                    
+                    # A previous installation of this addon that has completed or failed should not block a new request
+                    if addon_id in self.installing_addons_queue:
+                        previous_item = self.installing_addons_queue[addon_id]
+                        if previous_item.get('done_timestamp') != None or previous_item.get('failed_timestamp') != None:
+                            if previous_item.get('was_enabled') == True and not previous_item.get('restarted_after_update'):
+                                was_enabled = True # it was stopped for the previous attempt, and has not been restarted since
+                            del self.installing_addons_queue[addon_id]
                     
                     if not addon_id in self.installing_addons_queue:
                         self.installing_addons_queue[addon_id] = {
@@ -819,7 +846,8 @@ class CandleappstoreAdapter(Adapter):
                                 'tar_name':tar_name,
                                 'message':'Waiting to start',
                                 'download_attempts':0,
-                                'update':update
+                                'update':update,
+                                'was_enabled':was_enabled
                             }
                 elif not addon_id in list(self.installing_addons_queue.keys()):
                     if self.DEBUG:
@@ -990,6 +1018,7 @@ class CandleappstoreAdapter(Adapter):
                                                 if os.path.isdir(str(self.installing_addons_queue[addon_id]['target_dir'])):
                                                     if self.DEBUG:
                                                         print("deleting addon's old directory first. No way back now.")
+                                                    os.system('rm -rf ' + str(self.installing_addons_queue[addon_id]['target_dir']) + '_bak') # remove left-over backup, otherwise the old version would be moved inside it
                                                     os.system('mv ' + str(self.installing_addons_queue[addon_id]['target_dir']) + ' ' + str(self.installing_addons_queue[addon_id]['target_dir']) + '_bak')
                                                     self.installing_addons_queue[addon_id]['message'] = 'Replacing old addon with the new one'
                                                     time.sleep(1)
@@ -1082,6 +1111,10 @@ class CandleappstoreAdapter(Adapter):
                                                 else:
                                                     if self.DEBUG:
                                                         print("Failed to move the addon into place")
+                                                    # Put the old version back
+                                                    if os.path.isdir(str(self.installing_addons_queue[addon_id]['target_dir']) + '_bak'):
+                                                        os.system('rm -rf ' + str(self.installing_addons_queue[addon_id]['target_dir']))
+                                                        os.system('mv ' + str(self.installing_addons_queue[addon_id]['target_dir']) + '_bak ' + str(self.installing_addons_queue[addon_id]['target_dir']))
                                                     self.installing_addons_queue[addon_id]['message'] = 'Failed to move the addon into place'
                                                     self.installing_addons_queue[addon_id]['failed_timestamp'] = time.time()
                                                     time.sleep(1)
@@ -1106,7 +1139,7 @@ class CandleappstoreAdapter(Adapter):
                         except requests.exceptions.RequestException as ex:
                             if self.DEBUG:
                                 print("caught error downloading/installing an addon: ", ex)
-                            self.installing_addons_queue[addon_id]['message'] = 'An error occured while downloading'
+                            self.installing_addons_queue[addon_id]['message'] = 'An error occurred while downloading'
                             self.installing_addons_queue[addon_id]['failed_timestamp'] = time.time()
                             self.busy_installing_addon = None
                         
@@ -1114,7 +1147,7 @@ class CandleappstoreAdapter(Adapter):
                         except Exception as ex:
                             if self.DEBUG:
                                 print("caught error installing an addon: ", ex)
-                            self.installing_addons_queue[addon_id]['message'] = 'An error occured while installing'
+                            self.installing_addons_queue[addon_id]['message'] = 'An error occurred while installing'
                             self.installing_addons_queue[addon_id]['failed_timestamp'] = time.time()
                             self.busy_installing_addon = None
                 
@@ -1268,13 +1301,14 @@ class CandleappstoreAdapter(Adapter):
     def install_addon_from_url(self,url,addon_id,new_version=None):
         if self.DEBUG:
             print("in install_addon_from_url.  addon_id,url: ", addon_id, url)
-        succes = False
-        if self.busy_installing_addon_from_url == False and isinstance(url,str) and isinstance(addon_id,str) and len(addon_id) > 1 and url.startswith('https://'):
+        success = False
+        if self.busy_installing_addon_from_url == False and is_safe_url(url) and is_safe_addon_id(addon_id) and len(addon_id) > 1 and url.startswith('https://'):
             self.busy_installing_addon_from_url = True
             try:
                 
                 if os.path.isdir('/home/pi/.webthings/addons/' + str(addon_id) + '/.git'):
                     print("install_addon_from_url: aborting, .git folder spotted. Addon_id was: ", addon_id)
+                    self.busy_installing_addon_from_url = False
                     return False
                 
                 tar_filename = str(url).rsplit('/', 1)[-1]
@@ -1296,26 +1330,26 @@ class CandleappstoreAdapter(Adapter):
                             print("install_addon_from_url: download_output: \n\n", download_output, "\n\n")
                             
                     if os.path.isdir('/home/pi/.webthings/addons/package'):
-                        succes = True
+                        success = True
                         if os.path.isdir('/home/pi/.webthings/addons/' + addon_id):
                             os.system('rm -rf /home/pi/.webthings/addons/' + addon_id)
                             
                         os.system('mv /home/pi/.webthings/addons/package /home/pi/.webthings/addons/' + str(addon_id))
                         if os.path.isdir('/home/pi/.webthings/addons/package'):
-                            succes = False
+                            success = False
                             os.system('rm -rf /home/pi/.webthings/addons/package')
                         
                     os.system('rm /home/pi/.webthings/addons/*.tgz')
                     time.sleep(1)
                     self.busy_installing_addon_from_url = False
                     
-                    succes = (succes and os.path.isdir('/home/pi/.webthings/addons/' + addon_id))
-                    if succes and isinstance(new_version,str):
-                        version_check = run_command('cat manifest.json | grep \'"version"\' | awk \'{print $2}\'')
+                    success = (success and os.path.isdir('/home/pi/.webthings/addons/' + addon_id))
+                    if success and isinstance(new_version,str):
+                        version_check = run_command('cat /home/pi/.webthings/addons/' + str(addon_id) + '/manifest.json | grep \'"version"\' | awk \'{print $2}\'')
                         if isinstance(version_check,str):
                             version_check = version_check.replace('"','')
                             version_check = version_check.replace(',','').rstrip()
-                            if version_check != new_version:
+                            if version_check.lstrip('v') != new_version.lstrip('v'):
                                 if self.DEBUG:
                                     print("\ninstall_addon_from_url: ERROR, there seems to be a version mismatch: -->" + str(new_version) + "<-- != -->" + str(version_check) + "<--")
                             else:
@@ -1323,7 +1357,7 @@ class CandleappstoreAdapter(Adapter):
                                     print("install_addon_from_url: OK, installed version matches with the intended version: " + str(new_version))
                                 self.pre_release_addons[addon_id] = new_version
                                 
-                    return succes
+                    return success
             except Exception as ex:
                 print("caught error in install_addon_from_url: ", ex)
                 
@@ -1346,21 +1380,32 @@ class CandleappstoreAdapter(Adapter):
                         target_file_path = self.web_cache_data_dir_path + '/' + url_to_cache['to']
                         if self.DEBUG:
                             print("web_cache:  target_file_path: ", target_file_path)
+                        if '..' in url_to_cache['to']:
+                            continue
+                        # A failed download can leave an empty file behind
+                        if os.path.isfile(target_file_path) and os.path.getsize(target_file_path) == 0:
+                            os.remove(target_file_path)
+                        if self.failed_web_cache_downloads.get(target_file_path, 0) > time.time() - 3600:
+                            continue
                         if not os.path.isfile(target_file_path) and str(url_to_cache['from']).startswith('http'): # and (str(url_to_cache['from']).endswith('.jpg') or str(url_to_cache['from']).endswith('.png')):
                             filename = os.path.basename(target_file_path)
                             download_dir = target_file_path.rstrip(filename)
                             if not os.path.isdir(download_dir):
                                 if self.DEBUG:
                                     print("creating directory to cache file to first: ", download_dir)
-                                os.system('mkdir -p ' + str(download_dir))
+                                os.system('mkdir -p ' + shlex.quote(str(download_dir)))
                             if self.DEBUG:
                                 print("web_cache: downloading url_to_cache to: ", target_file_path)
-                            wget_command = 'wget ' + str(url_to_cache['from']) + ' -O ' + str(target_file_path)
+                            wget_command = 'wget -O ' + shlex.quote(str(target_file_path)) + ' -- ' + shlex.quote(str(url_to_cache['from']))
                             if self.DEBUG:
                                 print("wget_command: ", wget_command)
                             wget_check = str(run_command(wget_command))
                             if self.DEBUG:
                                 print("wget_check: ", wget_check)
+                            if os.path.isfile(target_file_path) and os.path.getsize(target_file_path) == 0:
+                                os.remove(target_file_path)
+                            if not os.path.isfile(target_file_path):
+                                self.failed_web_cache_downloads[target_file_path] = time.time()
                         if os.path.isfile(target_file_path):
                             if self.DEBUG:
                                 print("web_cache: OK, cached file (now) exists: ", target_file_path)
@@ -1391,6 +1436,8 @@ class CandleappstoreAdapter(Adapter):
         target_dir = os.path.join(self.user_profile['addonsDir'], str(addon_id))
         if os.path.isdir(target_dir):
             things_check = run_command("grep -r 'Device.__init__(' " + str(target_dir ))
+            if things_check == None:
+                things_check = '' # grep did not find anything
             if isinstance(things_check,str):
                 if self.DEBUG:
                     print("check_if_addon_has_things: Device.__init__( check: \n\n", things_check,"\n\n")
