@@ -1,5 +1,9 @@
 #!/bin/bash -e
 
+ADDON_ARCH="$1"
+#LANGUAGE_NAME="$2"
+#PYTHON_VERSION="$3"
+echo "ADDON_ARCH: $ADDON_ARCH"
 
 version=$(grep '"version"' manifest.json | cut -d: -f2 | cut -d\" -f2)
 
